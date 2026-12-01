@@ -1,0 +1,19 @@
+# On the edge VM. nginx terminates TLS and proxies to
+# 127.0.0.1:8000; the port is never published on a public interface.
+services:
+  edge-mcp:
+    build: .
+    image: edge-mcp:local
+    restart: unless-stopped
+    env_file: .env                 # secrets live here, outside the image (gitignored)
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./tools.yaml:/config/tools.yaml:ro
+      - ./data:/data               # audit.db (bind mount)
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

@@ -1,0 +1,49 @@
+# Copy to tools.yaml (gitignored) and mount it at /config/tools.yaml.
+# A tool that isn't listed here, or isn't enabled, does not exist.
+# Every argument a tool accepts comes from the allowlists below; no tool
+# takes a URL, host or free-form query. No secrets in this file: each tool
+# names the env var that holds its credential.
+
+tools:
+  ping:
+    enabled: true
+    scope: homelab.read
+
+  # LAN tools: leave off until your Tailscale ACLs and a non-admin HA user are in place.
+  homelab_status:
+    enabled: false
+    scope: homelab.read
+    watchers:
+      system: http://status-host.your-tailnet.ts.net:8000/system
+      network: http://status-host.your-tailnet.ts.net:8000/network
+
+  ha_states:
+    enabled: false
+    scope: homelab.read
+    target: http://homeassistant.your-tailnet.ts.net:8123
+    credential_env: HA_TOKEN
+    entities:
+      - light.living_room
+      - switch.living_room_fan
+      - binary_sensor.front_door
+    groups:
+      living_room: [light.living_room, switch.living_room_fan]
+
+  ha_history:
+    enabled: false
+    scope: homelab.read
+    target: http://homeassistant.your-tailnet.ts.net:8123
+    credential_env: HA_TOKEN
+    max_hours: 24
+    entities:
+      - binary_sensor.front_door
+      - sensor.living_room_temperature
+
+  frigate_events:
+    enabled: false
+    scope: homelab.read
+    target: http://frigate.your-tailnet.ts.net:5000
+    # credential_env: FRIGATE_TOKEN   # only if you point at Frigate's authenticated port
+    max_events: 20
+    cameras: [front, back]
+    labels: [person, car, dog]
