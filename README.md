@@ -80,6 +80,32 @@ test discovery and sign-in with MCP Inspector, and only then uncomment the
 If the hostname is shared with another app, add only the `/mcp` and
 `/.well-known/oauth-*` locations, not the catch-all `location /`.
 
+### Small VM? Build on your own machine
+
+On a free-tier-sized VM (about 1 GB of RAM, a fraction of a CPU), the image
+build can stall the whole box for many minutes. Build where you work instead,
+and ship the finished image over SSH:
+
+```bash
+deploy/push-image.sh <ssh-host> [remote-dir]    # remote-dir defaults to edge-mcp
+```
+
+It builds the commit you have checked out for the VM's CPU (it asks the VM, so
+an arm64 laptop can build for an x86_64 VM), labels the image with that commit,
+streams it with `docker save | ssh … docker load`, and restarts the container
+with `docker compose up -d --no-build`. Config changes (`docker-compose.yml`,
+`.env`, `tools.yaml`) still reach the VM through `git pull` and your own edits.
+`<ssh-host>` is any SSH alias, so it can point at a private address (a VPN or
+tailnet) if the public path is slow or unreliable for large uploads.
+
+To see which commit the VM runs:
+
+```bash
+docker image inspect edge-mcp:local --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+The first start after a restart can take a minute on a throttled VM.
+
 ## WorkOS setup
 
 1. Staging environment, Connect > Configuration: turn on Client ID Metadata
@@ -90,6 +116,22 @@ If the hostname is shared with another app, add only the `/mcp` and
    registrations): one dedicated to the claude.ai connector, and your own.
    Turn off open sign-up, and put both user IDs in `EDGE_MCP_OWNER_SUB`,
    comma-separated.
+
+## Cutting off a user
+
+An MCP sign-in through AuthKit is an application authorization, not an AuthKit
+login session. So the dashboard shows no sessions for these users, and ending
+sessions does **not** stop a connector: its refresh token keeps working, and
+by default it has no expiry. Two ways that do work:
+
+- **Here, immediately:** remove the user ID from `EDGE_MCP_OWNER_SUB` and
+  recreate the container (`docker compose up -d --force-recreate --no-build`).
+  Every request is checked against the list, so the next call is a 401, and
+  signing in again doesn't help.
+- **At WorkOS:** delete that user's authorization for the client
+  (`DELETE /user_management/users/{user_id}/authorized_applications/{client_id}`,
+  with your WorkOS API key). That removes its refresh tokens; an access token
+  already issued still works until it expires (5 minutes by default).
 
 ## Scopes
 
