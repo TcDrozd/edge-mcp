@@ -127,5 +127,5 @@ def test_settings_require_owner_and_https():
         Settings.from_env({"EDGE_MCP_BASE_URL": "https://x", "EDGE_MCP_AUTHKIT_DOMAIN": "https://y"})
     with pytest.raises(ConfigError, match="https"):
         Settings.from_env(
-            {"EDGE_MCP_BASE_URL": "http://x", "EDGE_MCP_AUTHKIT_DOMAIN": "https://y", "EDGE_MCP_OWNER_SUB": "u"}
+            {"EDGE_MCP_BASE_URL": "http://x", "EDGE_MCP_AUTHKIT_DOMAIN": "https://y", "EDGE_MCP_OWNER_SUB": "user_u"}
         )

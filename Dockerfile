@@ -6,7 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     EDGE_MCP_HOST=0.0.0.0 \
     EDGE_MCP_PORT=8000 \
     EDGE_MCP_TOOLS_FILE=/config/tools.yaml \
-    EDGE_MCP_AUDIT_DB=/data/audit.db
+    EDGE_MCP_AUDIT_DB=/data/audit.db \
+    FASTMCP_CHECK_FOR_UPDATES=off
 
 WORKDIR /app
 COPY pyproject.toml README.md ./
