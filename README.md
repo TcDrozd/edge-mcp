@@ -15,8 +15,10 @@ claude.ai ──HTTPS──> nginx (edge VM) ──> edge-mcp :8000 ──Tailsc
 ## What's in this skeleton
 
 - **Sign-in:** `AuthKitProvider` as the OAuth resource server. Tokens must be
-  signed by your AuthKit domain, carry `aud` = the exact connector URL, have
-  `sub` = your WorkOS user ID, and not be an `ai_agent` token. Anything else is a 401.
+  signed by your AuthKit domain, carry `aud` = the exact connector URL, have a
+  `sub` listed in `EDGE_MCP_OWNER_SUB`, and not be an `ai_agent` token.
+  Anything else is a 401. List a dedicated user for the claude.ai connector
+  plus your own: the audit log keeps them apart, and you can cut either off alone.
 - **Tools from `tools.yaml` only.** A tool not listed, or not `enabled`, never
   registers. Unknown names, write scopes and non-http targets fail at startup.
 - **Allowlists as enums.** Every argument is a name from `tools.yaml`
@@ -29,7 +31,9 @@ claude.ai ──HTTPS──> nginx (edge VM) ──> edge-mcp :8000 ──Tailsc
 - **Audit:** SQLite `tool_calls` table: time, subject, tool, arguments, result
   size, latency, allowed/denied/error. Never tokens or LAN credentials.
 - **Container:** non-root, read-only root filesystem, all capabilities dropped,
-  bound to `127.0.0.1:8000`, audit DB on a bind mount, secrets from `.env`.
+  bound to `127.0.0.1` only (port 8000, or `EDGE_MCP_HOST_PORT`), audit DB on a
+  bind mount, secrets from `.env`. No startup banner, and FastMCP's PyPI update
+  check is off, so the server makes no outbound calls of its own.
 - **nginx sketch:** `deploy/nginx-edge-mcp.conf` with `limit_req`, streaming
   settings, and the Anthropic range lock ready to uncomment.
 
@@ -43,7 +47,7 @@ pytest -q
 cp tools.example.yaml tools.yaml       # only ping is enabled
 export EDGE_MCP_BASE_URL=http://localhost:8000
 export EDGE_MCP_AUTHKIT_DOMAIN=https://your-app.authkit.app
-export EDGE_MCP_OWNER_SUB=user_XXXXXXXX
+export EDGE_MCP_OWNER_SUB=user_XXXXXXXX            # comma-separate to allow more than one
 export EDGE_MCP_TOOLS_FILE=./tools.yaml EDGE_MCP_AUDIT_DB=./data/audit.db
 edge-mcp
 ```
@@ -61,15 +65,20 @@ curl -si -X POST http://localhost:8000/mcp \
 ## Deploy on the edge VM
 
 ```bash
-cp .env.example .env && chmod 600 .env    # fill in base URL, AuthKit domain, your user ID
+cp .env.example .env && chmod 600 .env    # fill in base URL, AuthKit domain, allowed user IDs
 cp tools.example.yaml tools.yaml
 mkdir -p data && sudo chown 10001 data    # the container's non-root user writes audit.db here
 docker compose up -d --build
 ```
 
+If something else already uses port 8000, set `EDGE_MCP_HOST_PORT` in `.env`
+rather than editing `docker-compose.yml`, so `git pull` stays clean.
+
 Then add `deploy/nginx-edge-mcp.conf` to the MCP hostname's server block,
 test discovery and sign-in with MCP Inspector, and only then uncomment the
 `allow 160.79.104.0/21; deny all;` lines. After that, test from home over Tailscale.
+If the hostname is shared with another app, add only the `/mcp` and
+`/.well-known/oauth-*` locations, not the catch-all `location /`.
 
 ## WorkOS setup
 
@@ -77,8 +86,10 @@ test discovery and sign-in with MCP Inspector, and only then uncomment the
    Document, and Dynamic Client Registration as a fallback.
 2. Add `EDGE_MCP_BASE_URL` + `/mcp` (exactly) as the default Resource Indicator.
    The server checks `aud` against that same string.
-3. Create your one user, turn off open sign-up, and put the user ID in
-   `EDGE_MCP_OWNER_SUB`.
+3. Create the users that may sign in (normal AuthKit users, not agent
+   registrations): one dedicated to the claude.ai connector, and your own.
+   Turn off open sign-up, and put both user IDs in `EDGE_MCP_OWNER_SUB`,
+   comma-separated.
 
 ## Scopes
 

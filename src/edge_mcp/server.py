@@ -74,7 +74,10 @@ def main() -> None:
     settings = Settings.from_env()
     specs = load_tools(settings.tools_file)
     mcp = build_server(settings, specs)
-    mcp.run(transport="http", host=settings.host, port=settings.port, path=MCP_PATH)
+    # No banner: it also triggers FastMCP's PyPI update check on every start, an
+    # outbound call this server has no use for (the Dockerfile sets
+    # FASTMCP_CHECK_FOR_UPDATES=off as well).
+    mcp.run(transport="http", host=settings.host, port=settings.port, path=MCP_PATH, show_banner=False)
 
 
 if __name__ == "__main__":

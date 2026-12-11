@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ISSUER = "https://example.authkit.app"
 BASE = "https://mcp.example.com"
 OWNER = "user_owner"
+CLAUDE = "user_claude"  # the dedicated user the claude.ai connector signs in as
 
 
 @pytest.fixture
@@ -35,7 +36,7 @@ def settings(tmp_path):
         {
             "EDGE_MCP_BASE_URL": BASE,
             "EDGE_MCP_AUTHKIT_DOMAIN": ISSUER,
-            "EDGE_MCP_OWNER_SUB": OWNER,
+            "EDGE_MCP_OWNER_SUB": f"{CLAUDE}, {OWNER}",
             "EDGE_MCP_TOOLS_FILE": str(tmp_path / "tools.yaml"),
             "EDGE_MCP_AUDIT_DB": str(tmp_path / "audit.db"),
         }
@@ -81,7 +82,7 @@ def fake_lan_handler(request: httpx.Request) -> httpx.Response:
 def make_app(settings, keypair):
     def _make(tools_file):
         verifier = OwnerOnlyJWTVerifier(
-            owner_sub=OWNER,
+            allowed_subs=settings.allowed_subs,
             public_key=keypair.public_key,
             issuer=ISSUER,
             audience=settings.resource_url,

@@ -2,12 +2,16 @@
 
 AuthKit handles the whole OAuth dance (CIMD/DCR, PKCE, refresh). This server
 only verifies the JWTs AuthKit mints, and on top of the standard checks
-(signature, issuer, audience, expiry) it allows exactly one human: you.
+(signature, issuer, audience, expiry) it allows only the WorkOS users listed in
+EDGE_MCP_OWNER_SUB: typically a dedicated user the claude.ai connector signs in
+as, plus your own for testing. Each keeps its own `sub`, so the audit log tells
+them apart, and either can be cut off alone in WorkOS.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import JWTVerifier
@@ -23,11 +27,13 @@ AGENT_SUB_PROFILE = "ai_agent"
 
 
 class OwnerOnlyJWTVerifier(JWTVerifier):
-    """A JWTVerifier that also requires sub == owner and rejects agent tokens."""
+    """A JWTVerifier that also requires sub in the allowed users and rejects agent tokens."""
 
-    def __init__(self, *, owner_sub: str, **kwargs):
+    def __init__(self, *, allowed_subs: Iterable[str], **kwargs):
         super().__init__(**kwargs)
-        self.owner_sub = owner_sub
+        self.allowed_subs = frozenset(allowed_subs)
+        if not self.allowed_subs:
+            raise ValueError("allowed_subs must name at least one user")
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         access = await super().load_access_token(token)
@@ -37,8 +43,8 @@ class OwnerOnlyJWTVerifier(JWTVerifier):
 
     def check_owner(self, access: AccessToken) -> AccessToken | None:
         claims = access.claims or {}
-        if claims.get("sub") != self.owner_sub:
-            log.warning("Rejected token: subject is not the owner")
+        if claims.get("sub") not in self.allowed_subs:
+            log.warning("Rejected token: subject is not an allowed user")
             return None
         if claims.get("sub_profile") == AGENT_SUB_PROFILE:
             log.warning("Rejected token: sub_profile is %s", AGENT_SUB_PROFILE)
@@ -51,7 +57,7 @@ def build_auth(settings: Settings) -> AuthKitProvider:
     # so we set the audience ourselves to the exact connector URL. Add this same
     # URL as the default Resource Indicator in the WorkOS dashboard.
     verifier = OwnerOnlyJWTVerifier(
-        owner_sub=settings.owner_sub,
+        allowed_subs=settings.allowed_subs,
         jwks_uri=f"{settings.authkit_domain}/oauth2/jwks",
         issuer=settings.authkit_domain,
         audience=settings.resource_url,

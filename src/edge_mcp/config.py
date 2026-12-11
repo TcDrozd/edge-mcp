@@ -21,11 +21,25 @@ def _bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _user_ids(value: str) -> tuple[str, ...]:
+    """Parse a comma-separated list of WorkOS user IDs, keeping order, dropping repeats."""
+    subs = tuple(dict.fromkeys(part.strip() for part in value.split(",") if part.strip()))
+    if not subs:
+        raise ConfigError("EDGE_MCP_OWNER_SUB must list at least one WorkOS user ID")
+    bad = [sub for sub in subs if not sub.startswith("user_")]
+    if bad:
+        # Only user_... IDs: agent registrations (agent_reg_...) and anything else are refused.
+        raise ConfigError(
+            f"EDGE_MCP_OWNER_SUB: {len(bad)} of {len(subs)} entries are not WorkOS user IDs (user_...)"
+        )
+    return subs
+
+
 @dataclass(frozen=True)
 class Settings:
     base_url: str
     authkit_domain: str
-    owner_sub: str
+    allowed_subs: tuple[str, ...]
     tools_file: Path
     audit_db: Path
     host: str
@@ -56,6 +70,8 @@ class Settings:
             if not url.startswith("https://") and not url.startswith("http://localhost"):
                 raise ConfigError(f"{name} must be https:// (http://localhost allowed for local testing)")
 
+        allowed_subs = _user_ids(env["EDGE_MCP_OWNER_SUB"])
+
         try:
             port = int(env.get("EDGE_MCP_PORT", "8000"))
             lan_timeout = float(env.get("EDGE_MCP_LAN_TIMEOUT", "5"))
@@ -65,7 +81,7 @@ class Settings:
         return cls(
             base_url=base_url,
             authkit_domain=authkit_domain,
-            owner_sub=env["EDGE_MCP_OWNER_SUB"].strip(),
+            allowed_subs=allowed_subs,
             tools_file=Path(env.get("EDGE_MCP_TOOLS_FILE", "/config/tools.yaml")),
             audit_db=Path(env.get("EDGE_MCP_AUDIT_DB", "/data/audit.db")),
             host=env.get("EDGE_MCP_HOST", "127.0.0.1"),

@@ -7,7 +7,8 @@ services:
     restart: unless-stopped
     env_file: .env                 # secrets live here, outside the image (gitignored)
     ports:
-      - "127.0.0.1:8000:8000"
+      # Host side set by EDGE_MCP_HOST_PORT in .env (compose reads it), default 8000.
+      - "127.0.0.1:${EDGE_MCP_HOST_PORT:-8000}:8000"
     volumes:
       - ./tools.yaml:/config/tools.yaml:ro
       - ./data:/data               # audit.db (bind mount)
