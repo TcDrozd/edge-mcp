@@ -35,7 +35,7 @@ claude.ai ──HTTPS──> nginx (edge VM) ──> edge-mcp :8000 ──Tailsc
   bind mount, secrets from `.env`. No startup banner, and FastMCP's PyPI update
   check is off, so the server makes no outbound calls of its own.
 - **nginx sketch:** `deploy/nginx-edge-mcp.conf` with `limit_req`, streaming
-  settings, and the Anthropic range lock ready to uncomment.
+  settings, and the lock to Anthropic's published ranges ready to uncomment.
 
 ## Run it locally
 
@@ -76,7 +76,10 @@ rather than editing `docker-compose.yml`, so `git pull` stays clean.
 
 Then add `deploy/nginx-edge-mcp.conf` to the MCP hostname's server block,
 test discovery and sign-in with MCP Inspector, and only then uncomment the
-`allow 160.79.104.0/21; deny all;` lines. After that, test from home over Tailscale.
+`allow …; deny all;` lines: Anthropic's two published outbound ranges
+([list](https://platform.claude.com/docs/en/api/ip-addresses)), plus your tailnet
+if you want to keep testing from home. After that, reach `/mcp` from home over
+Tailscale (point the hostname at the VM's tailnet address).
 If the hostname is shared with another app, add only the `/mcp` and
 `/.well-known/oauth-*` locations, not the catch-all `location /`.
 
