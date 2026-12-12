@@ -24,8 +24,9 @@ claude.ai ──HTTPS──> nginx (edge VM) ──> edge-mcp :8000 ──Tailsc
 - **Allowlists as enums.** Every argument is a name from `tools.yaml`
   (entities, groups, cameras, labels, watchers). No tool takes a URL, host,
   path, command or free text.
-- **Tools:** `ping` (on), plus `homelab_status`, `ha_states`, `ha_history` and
-  `frigate_events` (written and tested against fakes, off in the example config).
+- **Tools:** `ping` (on), plus `homelab_status`, `ha_states`, `ha_history`,
+  `frigate_events` and `agent_chat_history` (written and tested against fakes,
+  off in the example config).
 - **LAN calls:** GET only, short timeout, no redirects, 1 MB response cap,
   small structured results instead of raw payloads.
 - **Audit:** SQLite `tool_calls` table: time, subject, tool, arguments, result
@@ -106,6 +107,48 @@ docker image inspect edge-mcp:local --format '{{index .Config.Labels "org.openco
 
 The first start after a restart can take a minute on a throttled VM.
 
+## OpenClaw group chat (`agent_chat_history`)
+
+Lets Claude read what an OpenClaw agent and the people in one of its group
+chats (say, a Telegram group) have been saying, so it can check in on the
+agent. It can't post, run tools or touch config.
+
+How it stays narrow:
+
+- edge-mcp is its **own paired device** on the Gateway, approved for
+  `operator.read` only. It calls exactly one RPC, `chat.history`, and drops the
+  connection if the Gateway reports any scope beyond `operator.read`.
+- The model picks a chat by short name (`team_chat`); the session key, URL and
+  token never reach it. Only **group** session keys load
+  (`agent:<agent>:<channel>:group:<id>[:topic:<n>]`): no DMs, no main session.
+- Tool calls, tool results and system rows are dropped; each message is capped
+  at `max_chars`. The audit log stores the chat name and limit, never text.
+- The device key and token live in `identity_file` (chmod 600, never in git).
+  The Gateway's shared token is typed once at a hidden prompt to pair, then
+  forgotten. Revoke anytime on the OpenClaw host with `openclaw devices revoke`
+  or `openclaw devices remove`.
+
+Setup (the Gateway must be reachable from the edge over Tailscale, ideally as
+`wss://` through Tailscale Serve):
+
+1. On the OpenClaw host, find the group's session key:
+   `openclaw sessions --json` (look for `...:group:<chatId>`).
+2. Add the `agent_chat_history` entry to `tools.yaml` with that key under
+   `chats`, leave `enabled: false` for now.
+3. Make the identity folder and pair (the container user is uid 10001):
+   ```bash
+   mkdir -p openclaw && sudo chown 10001 openclaw && chmod 700 openclaw
+   docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair init
+   docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair pair
+   ```
+   `pair` prints a request id. On the OpenClaw host, `openclaw devices list`
+   should show it asking for role `operator`, scope `operator.read`; then
+   `openclaw devices approve <requestId>` and run `pair` again. It saves the
+   device token and runs `check`, which must say `granted scopes: operator.read`
+   and `readable` for each chat.
+4. Mount the folder read-only in `docker-compose.yml`
+   (`- ./openclaw:/config/openclaw:ro`), set `enabled: true`, recreate.
+
 ## WorkOS setup
 
 1. Staging environment, Connect > Configuration: turn on Client ID Metadata
@@ -147,6 +190,7 @@ sqlite3 data/audit.db "SELECT ts, tool, outcome, latency_ms, arguments FROM tool
 
 ## Not here on purpose
 
-No shell, exec, generic HTTP or Proxmox tool, ever. `ha_control` (writes) is a
+No shell, exec, generic HTTP or Proxmox tool, ever. No tool that posts into an
+agent's chat; reading the group is as far as `agent_chat_history` goes. `ha_control` (writes) is a
 later, separate decision and would need the `homelab.write` scope, which v1
 refuses to load.

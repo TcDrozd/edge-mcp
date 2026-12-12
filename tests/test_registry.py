@@ -11,7 +11,7 @@ def write(tmp_path, text):
 
 def test_example_file_loads(all_tools_file):
     names = {s.name for s in load_tools(all_tools_file)}
-    assert names == {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events"}
+    assert names == {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events", "agent_chat_history"}
 
 
 def test_unknown_tool_fails(tmp_path):
