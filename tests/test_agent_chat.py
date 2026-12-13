@@ -1,5 +1,6 @@
 """agent_chat_history and the read-only OpenClaw gateway client, against a fake gateway."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -276,7 +277,7 @@ def test_normalize_keeps_only_spoken_text():
     rows = normalize(HISTORY, limit=10, max_chars=300)
     assert [r["role"] for r in rows] == ["user", "assistant", "assistant"]
     assert rows[0]["sender"] == "Dana" and rows[0]["time"] == "2025-12-11T21:53:20+00:00"
-    assert rows[1]["truncated"] is True and len(rows[1]["text"]) <= 306
+    assert rows[1]["truncated"] is True and len(rows[1]["text"]) == 300
     assert "raw tool output" not in json.dumps(rows)
     assert normalize(HISTORY, limit=1, max_chars=300)[0]["text"] == SECRET_TEXT
 
@@ -343,13 +344,13 @@ def test_pairing_flow(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(openclaw_pair.getpass, "getpass", lambda prompt: SHARED)
     waiting = FakeGateway(pairing=True)
-    monkeypatch.setattr(openclaw_gateway.websockets, "connect", waiting.connect)
+    monkeypatch.setattr(openclaw_gateway, "_GatewayConnect", waiting.connect)
     assert openclaw_pair.main(["pair", "--tools-file", str(tools)]) == 3
     assert "openclaw devices approve req-42" in capsys.readouterr().out
     assert waiting.connects == [SHARED]
 
     approved = FakeGateway(scopes=["operator.read"], issue_token=DEVICE_TOKEN, history=HISTORY)
-    monkeypatch.setattr(openclaw_gateway.websockets, "connect", approved.connect)
+    monkeypatch.setattr(openclaw_gateway, "_GatewayConnect", approved.connect)
     assert openclaw_pair.main(["pair", "--tools-file", str(tools)]) == 0
     out = capsys.readouterr().out
     assert "team_chat: readable" in out and SECRET_TEXT not in out
@@ -358,3 +359,140 @@ def test_pairing_flow(tmp_path, monkeypatch, capsys):
     assert SHARED not in ident_path.read_text()
     # pair connects once with the shared secret, then check reconnects with the device token only
     assert approved.connects == [SHARED, DEVICE_TOKEN]
+
+
+def test_pairing_keeps_existing_identity_when_device_grant_is_too_broad(tmp_path, identity, monkeypatch):
+    tools = tools_yaml(tmp_path, identity)
+    DeviceIdentity.load(identity).with_token("prior-token").save(identity)
+    original = identity.read_bytes()
+    pairing = FakeGateway(issue_token=DEVICE_TOKEN)
+    device = FakeGateway(scopes=["operator.read", "operator.write"])
+
+    async def connect(*args, **kwargs):
+        gateway = device if pairing.connects else pairing
+        return await gateway.connect(*args, **kwargs)
+
+    monkeypatch.setattr(openclaw_pair.getpass, "getpass", lambda prompt: SHARED)
+    monkeypatch.setattr(openclaw_gateway, "_GatewayConnect", connect)
+    assert openclaw_pair.main(["pair", "--tools-file", str(tools)]) == 5
+    assert device.connects == [DEVICE_TOKEN] and not device.calls
+    assert identity.read_bytes() == original
+
+
+def test_pairing_never_persists_echoed_shared_token(tmp_path, identity, monkeypatch):
+    tools = tools_yaml(tmp_path, identity)
+    original = identity.read_bytes()
+    gw = FakeGateway(issue_token=SHARED)
+    monkeypatch.setattr(openclaw_pair.getpass, "getpass", lambda prompt: SHARED)
+    monkeypatch.setattr(openclaw_gateway, "_GatewayConnect", gw.connect)
+    assert openclaw_pair.main(["pair", "--tools-file", str(tools)]) != 0
+    assert identity.read_bytes() == original
+
+
+@pytest.mark.parametrize("stage", ["send", "recv"])
+async def test_rpc_timeout_covers_the_whole_exchange(stage):
+    class StalledSocket:
+        async def send(self, request):
+            if stage == "send":
+                await asyncio.sleep(0.5)
+                pytest.fail("send was outside the timeout")
+
+        async def recv(self):
+            await asyncio.sleep(0.5)
+            pytest.fail("recv was outside the timeout")
+
+    gw = openclaw_gateway.GatewaySession(StalledSocket(), ["operator.read"], None)
+    with pytest.raises(GatewayError, match="timed out") as caught:
+        await gw.call("chat.history", {}, timeout=0.01)
+    assert SECRET_TEXT not in str(caught.value)
+
+
+async def test_check_reports_disconnect_without_printing_transport_details(tmp_path, identity, monkeypatch, capsys):
+    tools = tools_yaml(tmp_path, identity)
+    gw = FakeGateway()
+
+    class Disconnected(FakeSocket):
+        async def recv(self):
+            if self.gw.calls:
+                raise ConnectionResetError(SECRET_TEXT)
+            return await super().recv()
+
+    async def connect(*args, **kwargs):
+        return Disconnected(gw)
+
+    monkeypatch.setattr(openclaw_gateway, "_GatewayConnect", connect)
+    assert await openclaw_pair.cmd_check(openclaw_pair._spec(tools), 1) != 0
+    output = capsys.readouterr()
+    assert SECRET_TEXT not in output.out + output.err
+
+
+def test_stale_temp_file_cannot_change_identity_permissions(identity):
+    stale = identity.with_suffix(".json.tmp")
+    stale.touch()
+    stale.chmod(0o644)
+    DeviceIdentity.load(identity).save(identity)
+    assert stat.S_IMODE(identity.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("scopes", [[], ["operator.read", None], ["operator.read", {}]])
+async def test_malformed_grant_is_not_normalized_to_read_only(identity, scopes):
+    gw = FakeGateway(scopes=scopes)
+    with pytest.raises(GatewayError):
+        async with open_session("wss://gw", DeviceIdentity.load(identity), connect=gw.connect):
+            pass
+    assert not gw.calls
+
+
+async def test_gateway_error_fields_are_not_forwarded_to_mcp_or_audit(
+    make_app, tmp_path, identity, session, token, settings
+):
+    class Refusal(FakeSocket):
+        async def send(self, raw):
+            await super().send(raw)
+            if self.gw.calls:
+                self.out[-1]["error"] = {"code": "FORBIDDEN", "details": {"code": SECRET_TEXT}}
+
+    async def connect(*args, **kwargs):
+        return Refusal(FakeGateway(refuse=True))
+
+    app = make_app(tools_yaml(tmp_path, identity), ws_connect=connect)
+    async with session(app, token()) as client:
+        await client.start()
+        result = await client.call("tools/call", {"name": "agent_chat_history", "arguments": {"chat": "team_chat"}})
+    assert result["result"]["isError"]
+    assert SECRET_TEXT not in json.dumps(result)
+    with sqlite3.connect(settings.audit_db) as db:
+        row = db.execute("SELECT outcome, error FROM tool_calls").fetchone()
+    assert row[0] == "error" and SECRET_TEXT not in row[1]
+
+
+async def test_redirect_is_rejected_before_authentication(identity, monkeypatch):
+    from http import HTTPStatus
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    contacted = False
+
+    async def handler(socket):
+        nonlocal contacted
+        contacted = True
+        await socket.close()
+
+    async def route(connection, request):
+        if request.path == "/":
+            response = connection.respond(HTTPStatus.FOUND, "Moved")
+            response.headers["Location"] = "/other"
+            return response
+
+    async with serve(handler, "127.0.0.1", 0, process_request=route) as server:
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(GatewayError, match="InvalidStatus"):
+            async with open_session(f"ws://127.0.0.1:{port}", DeviceIdentity.load(identity), timeout=3):
+                pass
+    assert not contacted
+
+
+@pytest.mark.parametrize("bad_history", [{}, {"messages": "not a list"}])
+async def test_malformed_history_cannot_pass_check(tmp_path, identity, monkeypatch, bad_history):
+    gw = FakeGateway(history=bad_history)
+    monkeypatch.setattr(openclaw_gateway, "_GatewayConnect", gw.connect)
+    assert await openclaw_pair.cmd_check(openclaw_pair._spec(tools_yaml(tmp_path, identity)), 1) == 1

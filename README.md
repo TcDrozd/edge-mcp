@@ -145,7 +145,9 @@ How it stays narrow:
 
 - edge-mcp is its **own paired device** on the Gateway, approved for
   `operator.read` only. It calls exactly one RPC, `chat.history`, and drops the
-  connection if the Gateway reports any scope beyond `operator.read`.
+  device connection unless it receives exactly `operator.read`.
+  The chat allowlist is enforced by edge-mcp. The Gateway scope itself covers
+  other reads, so protect the device file like a credential.
 - The model picks a chat by short name (`team_chat`); the session key, URL and
   token never reach it. Only **group** session keys load
   (`agent:<agent>:<channel>:group:<id>[:topic:<n>]`): no DMs, no main session.
@@ -156,8 +158,10 @@ How it stays narrow:
   forgotten. Revoke anytime on the OpenClaw host with `openclaw devices revoke`
   or `openclaw devices remove`.
 
-Setup (the Gateway must be reachable from the edge over Tailscale, ideally as
-`wss://` through Tailscale Serve):
+Use a direct `wss://` endpoint on your tailnet, for example through Tailscale
+Serve. The client rejects redirects. For initial pairing, avoid a direct
+loopback connection or a plain SSH port forward. OpenClaw [does not issue a
+new device token to this backend client on direct loopback](https://docs.openclaw.ai/gateway/protocol/handshake).
 
 1. On the OpenClaw host, find the group's session key:
    `openclaw sessions --json` (look for `...:group:<chatId>`).
@@ -165,15 +169,17 @@ Setup (the Gateway must be reachable from the edge over Tailscale, ideally as
    `chats`, leave `enabled: false` for now.
 3. Make the identity folder and pair (the container user is uid 10001):
    ```bash
-   mkdir -p openclaw && sudo chown 10001 openclaw && chmod 700 openclaw
+   sudo install -d -m 700 -o 10001 openclaw
    docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair init
    docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair pair
    ```
    `pair` prints a request id. On the OpenClaw host, `openclaw devices list`
    should show it asking for role `operator`, scope `operator.read`; then
-   `openclaw devices approve <requestId>` and run `pair` again. It saves the
-   device token and runs `check`, which must say `granted scopes: operator.read`
-   and `readable` for each chat.
+   `openclaw devices approve <requestId>` and run `pair` again. It checks the
+   new device token in memory before saving it. Look for
+   `granted scopes: operator.read` and `readable` for each chat. An empty
+   result does not confirm the session key. Verify it against a known group
+   message before relying on the tool.
 4. Mount the folder read-only in `docker-compose.yml`
    (`- ./openclaw:/config/openclaw:ro`), set `enabled: true`, recreate.
 
