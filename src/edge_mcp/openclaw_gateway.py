@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ from typing import Any
 import websockets
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from websockets.asyncio.client import connect as WebSocketConnect
 
 PROTOCOL_VERSION = 4
 READ_SCOPE = "operator.read"
@@ -52,6 +54,13 @@ MAX_FRAME_BYTES = 2_000_000
 
 class GatewayError(RuntimeError):
     """A Gateway call failed. The message is safe to show to the model (no content, no secrets)."""
+
+
+class _GatewayConnect(WebSocketConnect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        # Credentials are sent after the upgrade. Only the configured endpoint
+        # may receive them, even if a reverse proxy sends a redirect.
+        return exc
 
 
 class PairingRequired(GatewayError):
@@ -93,6 +102,8 @@ class DeviceIdentity:
             raise GatewayError("device identity file not found; run edge-mcp-openclaw-pair first") from exc
         except (OSError, ValueError) as exc:
             raise GatewayError("device identity file is unreadable") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("token"), (str, type(None))):
+            raise GatewayError("device identity file is malformed")
         ident = cls(
             device_id=str(data.get("device_id", "")),
             private_key_pem=str(data.get("private_key_pem", "")),
@@ -105,7 +116,7 @@ class DeviceIdentity:
     def verify(self) -> None:
         try:
             key = self._private_key()
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise GatewayError("device identity file holds an invalid key") from exc
         if _fingerprint(key.public_key()) != self.device_id:
             raise GatewayError("device identity file: device_id doesn't match its key")
@@ -113,20 +124,22 @@ class DeviceIdentity:
     def save(self, path: Path) -> None:
         """Write atomically with mode 600 (the file holds a private key and a bearer token)."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(
-                {
-                    "device_id": self.device_id,
-                    "public_key_pem": self.public_key_pem,
-                    "private_key_pem": self.private_key_pem,
-                    "token": self.token,
-                },
-                fh,
-                indent=2,
-            )
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(
+                    {
+                        "device_id": self.device_id,
+                        "public_key_pem": self.public_key_pem,
+                        "private_key_pem": self.private_key_pem,
+                        "token": self.token,
+                    },
+                    fh,
+                    indent=2,
+                )
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def with_token(self, token: str) -> "DeviceIdentity":
         return DeviceIdentity(self.device_id, self.private_key_pem, self.public_key_pem, token)
@@ -213,12 +226,22 @@ def build_connect(identity: DeviceIdentity, *, nonce: str, ts: int, token: str |
     return {"type": "req", "id": str(uuid.uuid4()), "method": "connect", "params": params}
 
 
+# GatewayError text reaches both the caller and the audit database. Never
+# interpolate arbitrary response fields, including purported error codes.
+_PUBLIC_CODES = frozenset({
+    "FORBIDDEN", "INVALID_REQUEST", "UNAVAILABLE", "NOT_PAIRED", "PAIRING_REQUIRED",
+    "AUTH_TOKEN_MISMATCH", "AUTH_DEVICE_TOKEN_MISMATCH", "AUTH_TOKEN_MISSING", "AUTH_RATE_LIMITED",
+})
+
+
 def _error_text(err: Any) -> tuple[str, dict]:
     if not isinstance(err, dict):
         return "unknown error", {}
     details = err.get("details") if isinstance(err.get("details"), dict) else {}
-    code = details.get("code") or err.get("code") or "error"
-    return str(code), details
+    for code in (details.get("code"), err.get("code")):
+        if isinstance(code, str) and code in _PUBLIC_CODES:
+            return code, details
+    return "error", details
 
 
 class GatewaySession:
@@ -233,16 +256,24 @@ class GatewaySession:
         if method not in ALLOWED_METHODS:
             raise GatewayError(f"method {method!r} is not allowed")
         req_id = str(uuid.uuid4())
-        await self._ws.send(json.dumps({"type": "req", "id": req_id, "method": method, "params": params}))
-        async with asyncio.timeout(timeout):
-            while True:
-                frame = _parse(await self._ws.recv())
-                if frame.get("type") != "res" or frame.get("id") != req_id:
-                    continue  # events (ticks, presence) are ignored
-                if frame.get("ok"):
-                    return frame.get("payload")
-                code, _ = _error_text(frame.get("error"))
-                raise GatewayError(f"gateway refused {method} ({code})")
+        try:
+            async with asyncio.timeout(timeout):
+                await self._ws.send(json.dumps({"type": "req", "id": req_id, "method": method, "params": params}))
+                while True:
+                    frame = _parse(await self._ws.recv())
+                    if frame.get("type") == "res" and frame.get("id") == req_id:
+                        break
+        except TimeoutError as exc:
+            raise GatewayError("gateway timed out") from exc
+        except (OSError, websockets.WebSocketException) as exc:
+            raise GatewayError("gateway connection failed") from exc
+        if frame.get("ok") is not True:
+            code, _ = _error_text(frame.get("error"))
+            raise GatewayError(f"gateway refused {method} ({code})")
+        payload = frame.get("payload")
+        if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+            raise GatewayError("gateway returned malformed chat history")
+        return payload
 
 
 def _parse(raw: Any) -> dict:
@@ -273,7 +304,7 @@ class open_session:
         self.token = token if token is not None else identity.token
         # Only the one-time pairing connect (shared secret) may see a broader grant.
         self.require_read_only = require_read_only
-        self._connect = connect or websockets.connect
+        self._connect = connect or _GatewayConnect
         self._ws = None
 
     async def __aenter__(self) -> GatewaySession:
@@ -285,15 +316,14 @@ class open_session:
                     self.url, max_size=MAX_FRAME_BYTES, open_timeout=self.timeout, user_agent_header=CLIENT_VERSION
                 )
                 return await self._handshake()
-        except GatewayError:
+        except BaseException as exc:
+            # __aexit__ won't run if the handshake fails or is cancelled.
             await self._close()
+            if isinstance(exc, TimeoutError):
+                raise GatewayError("gateway timed out") from exc
+            if isinstance(exc, (OSError, websockets.WebSocketException)):
+                raise GatewayError(f"gateway unreachable ({type(exc).__name__})") from exc
             raise
-        except TimeoutError as exc:
-            await self._close()
-            raise GatewayError("gateway timed out") from exc
-        except (OSError, websockets.WebSocketException) as exc:
-            await self._close()
-            raise GatewayError(f"gateway unreachable ({type(exc).__name__})") from exc
 
     async def __aexit__(self, *exc) -> None:
         await self._close()
@@ -309,7 +339,9 @@ class open_session:
     async def _handshake(self) -> GatewaySession:
         ws = self._ws
         challenge = _parse(await ws.recv())
-        payload = challenge.get("payload") or {}
+        payload = challenge.get("payload")
+        if challenge.get("type") != "event" or not isinstance(payload, dict):
+            raise GatewayError("gateway didn't send a valid connect challenge")
         nonce, ts = payload.get("nonce"), payload.get("ts")
         if challenge.get("event") != "connect.challenge" or not isinstance(nonce, str) or not isinstance(ts, int):
             raise GatewayError("gateway didn't send a valid connect challenge")
@@ -319,15 +351,20 @@ class open_session:
             frame = _parse(await ws.recv())
             if frame.get("type") == "res" and frame.get("id") == req["id"]:
                 break
-        if not frame.get("ok"):
+        if frame.get("ok") is not True:
             code, details = _error_text(frame.get("error"))
             if code in {"PAIRING_REQUIRED", "NOT_PAIRED"}:
                 raise PairingRequired(details.get("requestId"), self.identity.device_id)
             raise GatewayError(f"gateway refused connect ({code})")
-        auth = (frame.get("payload") or {}).get("auth") or {}
-        scopes = [s for s in auth.get("scopes") or [] if isinstance(s, str)]
+        hello = frame.get("payload")
+        if not isinstance(hello, dict) or hello.get("type") != "hello-ok" or hello.get("protocol") != PROTOCOL_VERSION:
+            raise GatewayError("gateway returned an invalid handshake")
+        auth = hello.get("auth")
+        if not isinstance(auth, dict) or auth.get("role") != "operator":
+            raise GatewayError("expected gateway operator role")
+        scopes = auth.get("scopes")
         # Fail closed: this client only ever runs with read access. A broader grant
         # means the device was paired wider than intended; re-pair it read-only.
-        if self.require_read_only and scopes != [READ_SCOPE]:
-            raise GatewayError(f"gateway granted {sorted(scopes) or 'no'} scopes; expected only {READ_SCOPE}")
+        if not isinstance(scopes, list) or (self.require_read_only and scopes != [READ_SCOPE]):
+            raise GatewayError(f"unexpected gateway permissions; expected only {READ_SCOPE}")
         return GatewaySession(ws, scopes, auth.get("deviceToken"))

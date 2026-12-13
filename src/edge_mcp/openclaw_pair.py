@@ -63,16 +63,24 @@ async def cmd_pair(spec: ToolSpec, timeout: float) -> int:
         print(f"  openclaw devices approve {exc.request_id or '<requestId>'}")
         print("Then run this command again.")
         return 3
-    if not issued:
-        print("Connected, but the gateway issued no device token. Is the device approved?", file=sys.stderr)
+    if not isinstance(issued, str) or not issued.strip() or issued.strip() == shared:
+        print("Gateway issued no distinct device token. Check approval and use the remote endpoint.", file=sys.stderr)
         return 4
-    ident.with_token(issued).save(path)
+    candidate = ident.with_token(issued)
+    status = await _check_device(spec, timeout, candidate)
+    if status:
+        return status
+    candidate.save(path)
     print(f"Saved the device token to {path}.")
-    return await cmd_check(spec, timeout)
+    return 0
 
 
 async def cmd_check(spec: ToolSpec, timeout: float) -> int:
     ident = DeviceIdentity.load(Path(spec.opt("identity_file")))
+    return await _check_device(spec, timeout, ident)
+
+
+async def _check_device(spec: ToolSpec, timeout: float, ident: DeviceIdentity) -> int:
     try:
         async with open_session(spec.target, ident, timeout=timeout) as gw:
             print(f"Device token works; granted scopes: {', '.join(gw.granted_scopes)} (expected {READ_SCOPE} only)")
@@ -80,7 +88,7 @@ async def cmd_check(spec: ToolSpec, timeout: float) -> int:
             for chat, key in spec.opt("chats").items():
                 try:
                     raw = await gw.call("chat.history", {"sessionKey": key, "limit": 1}, timeout=timeout)
-                    count = len(raw.get("messages") or []) if isinstance(raw, dict) else 0
+                    count = len(raw["messages"])
                     print(f"  {chat}: readable ({'has messages' if count else 'no messages returned'})")
                 except GatewayError as exc:
                     failures += 1

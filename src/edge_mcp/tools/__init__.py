@@ -10,8 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import websockets
-
 from fastmcp import FastMCP
 from fastmcp.server.auth import require_scopes
 from mcp.types import ToolAnnotations
@@ -28,7 +26,7 @@ class ToolContext:
     enforce_scopes: bool
     gateway_timeout: float = 10.0
     # How OpenClaw gateway tools open a WebSocket; tests swap in a fake gateway.
-    ws_connect: Callable = websockets.connect
+    ws_connect: Callable | None = None
 
 
 def choice(names: list[str]) -> Any:

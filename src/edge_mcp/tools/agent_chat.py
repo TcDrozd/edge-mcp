@@ -25,7 +25,7 @@ from ..openclaw_gateway import DeviceIdentity, GatewayError, open_session
 from ..registry import ToolSpec
 from . import ToolContext, add_tool, choice
 
-SPEAKING_ROLES = {"user", "assistant"}
+SPEAKING_ROLES = ("user", "assistant")
 SENDER_KEYS = ("senderName", "senderLabel", "sender_name", "author", "from")
 
 
@@ -77,7 +77,7 @@ def normalize(raw: Any, *, limit: int, max_chars: int) -> list[dict]:
         row = {
             "role": msg["role"],
             "time": _time(msg.get("timestamp") or msg.get("ts") or msg.get("createdAt")),
-            "text": text[:max_chars] + (" [...]" if clipped else ""),
+            "text": text[:max_chars],
         }
         sender = _sender(msg)
         if sender:
