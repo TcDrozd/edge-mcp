@@ -24,8 +24,9 @@ claude.ai ──HTTPS──> nginx (edge VM) ──> edge-mcp :8000 ──Tailsc
 - **Allowlists as enums.** Every argument is a name from `tools.yaml`
   (entities, groups, cameras, labels, watchers). No tool takes a URL, host,
   path, command or free text.
-- **Tools:** `ping` (on), plus `homelab_status`, `ha_states`, `ha_history` and
-  `frigate_events` (written and tested against fakes, off in the example config).
+- **Tools:** `ping` (on), plus `homelab_status`, `ha_states`, `ha_history`,
+  `frigate_events` and `agent_chat_history` (written and tested against fakes,
+  off in the example config).
 - **LAN calls:** GET only, short timeout, no redirects, 1 MB response cap,
   small structured results instead of raw payloads.
 - **Audit:** SQLite `tool_calls` table: time, subject, tool, arguments, result
@@ -109,6 +110,82 @@ docker image inspect edge-mcp:local --format '{{index .Config.Labels "org.openco
 
 The first start after a restart can take a minute on a throttled VM.
 
+### Use an image from GitHub Actions
+
+Pull requests to `main` and pushes to `main` run pytest on Python 3.12 and 3.14.
+If both pass, native amd64 and arm64 runners build the image and start Compose
+with the example configuration. The smoke test checks the container user,
+audit database, pairing CLI, health endpoint, OAuth discovery and the 401
+challenge for an unsigned MCP request. CI needs no homelab credentials.
+
+On a push to `main`, each successful container job uploads the exact image it
+tested and a SHA-256 checksum as a workflow artifact for seven days. Deployment
+is manual. No runner connects to the VM.
+
+From a successful **CI and delivery** run on `main`, download the artifact for
+the desired commit and the VM's CPU (`uname -m` on the VM gives `x86_64` for
+`amd64` or `aarch64` for `arm64`). Extract it into an empty directory.
+From that directory on your machine, with the VM configured as above:
+
+```bash
+host=my-edge-vm    # your SSH alias
+shasum -a 256 -c edge-mcp-*.tar.gz.sha256 &&
+  ssh "$host" 'docker load && cd edge-mcp && docker compose up -d --no-build --wait' < edge-mcp-*.tar.gz
+```
+
+Adjust the remote directory if necessary. Keep the VM's Compose file in sync
+with the selected revision. The archive contains the `edge-mcp:local` image
+only. The VM keeps its own configuration, device identity and audit data.
+To roll back the image, repeat with a previous successful artifact.
+
+## OpenClaw group chat (`agent_chat_history`)
+
+Lets Claude read what an OpenClaw agent and the people in one of its group
+chats (say, a Telegram group) have been saying, so it can check in on the
+agent. It can't post, run tools or touch config.
+
+How it stays narrow:
+
+- edge-mcp is its **own paired device** on the Gateway, approved for
+  `operator.read` only. It calls exactly one RPC, `chat.history`, and drops the
+  device connection unless it receives exactly `operator.read`.
+  The chat allowlist is enforced by edge-mcp. The Gateway scope itself covers
+  other reads, so protect the device file like a credential.
+- The model picks a chat by short name (`team_chat`); the session key, URL and
+  token never reach it. Only **group** session keys load
+  (`agent:<agent>:<channel>:group:<id>[:topic:<n>]`): no DMs, no main session.
+- Tool calls, tool results and system rows are dropped; each message is capped
+  at `max_chars`. The audit log stores the chat name and limit, never text.
+- The device key and token live in `identity_file` (chmod 600, never in git).
+  The Gateway's shared token is typed once at a hidden prompt to pair, then
+  forgotten. Revoke anytime on the OpenClaw host with `openclaw devices revoke`
+  or `openclaw devices remove`.
+
+Use a direct `wss://` endpoint on your tailnet, for example through Tailscale
+Serve. The client rejects redirects. For initial pairing, avoid a direct
+loopback connection or a plain SSH port forward. OpenClaw [does not issue a
+new device token to this backend client on direct loopback](https://docs.openclaw.ai/gateway/protocol/handshake).
+
+1. On the OpenClaw host, find the group's session key:
+   `openclaw sessions --json` (look for `...:group:<chatId>`).
+2. Add the `agent_chat_history` entry to `tools.yaml` with that key under
+   `chats`, leave `enabled: false` for now.
+3. Make the identity folder and pair (the container user is uid 10001):
+   ```bash
+   sudo install -d -m 700 -o 10001 openclaw
+   docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair init
+   docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair pair
+   ```
+   `pair` prints a request id. On the OpenClaw host, `openclaw devices list`
+   should show it asking for role `operator`, scope `operator.read`; then
+   `openclaw devices approve <requestId>` and run `pair` again. It checks the
+   new device token in memory before saving it. Look for
+   `granted scopes: operator.read` and `readable` for each chat. An empty
+   result does not confirm the session key. Verify it against a known group
+   message before relying on the tool.
+4. Mount the folder read-only in `docker-compose.yml`
+   (`- ./openclaw:/config/openclaw:ro`), set `enabled: true`, recreate.
+
 ## WorkOS setup
 
 1. Staging environment, Connect > Configuration: turn on Client ID Metadata
@@ -150,6 +227,7 @@ sqlite3 data/audit.db "SELECT ts, tool, outcome, latency_ms, arguments FROM tool
 
 ## Not here on purpose
 
-No shell, exec, generic HTTP or Proxmox tool, ever. `ha_control` (writes) is a
+No shell, exec, generic HTTP or Proxmox tool, ever. No tool that posts into an
+agent's chat; reading the group is as far as `agent_chat_history` goes. `ha_control` (writes) is a
 later, separate decision and would need the `homelab.write` scope, which v1
 refuses to load.

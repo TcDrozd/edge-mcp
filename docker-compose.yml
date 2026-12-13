@@ -12,6 +12,8 @@ services:
     volumes:
       - ./tools.yaml:/config/tools.yaml:ro
       - ./data:/data               # audit.db (bind mount)
+      # agent_chat_history only, after pairing (README "OpenClaw group chat"):
+      # - ./openclaw:/config/openclaw:ro
     read_only: true
     tmpfs:
       - /tmp

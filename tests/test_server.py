@@ -62,7 +62,7 @@ async def test_tools_offer_allowlists_as_enums_and_are_read_only(make_app, all_t
     async with session(app, token()) as s:
         await s.start()
         tools = {t["name"]: t for t in (await s.call("tools/list"))["result"]["tools"]}
-    assert set(tools) == {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events"}
+    assert set(tools) == {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events", "agent_chat_history"}
     for t in tools.values():
         assert t["annotations"]["readOnlyHint"] is True
     schema = str(tools["ha_states"]["inputSchema"])

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from edge_mcp.registry import RegistryError, load_tools
@@ -9,9 +11,14 @@ def write(tmp_path, text):
     return p
 
 
+def test_example_enables_only_ping():
+    example = Path(__file__).resolve().parents[1] / "tools.example.yaml"
+    assert [spec.name for spec in load_tools(example) if spec.enabled] == ["ping"]
+
+
 def test_example_file_loads(all_tools_file):
     names = {s.name for s in load_tools(all_tools_file)}
-    assert names == {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events"}
+    assert names == {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events", "agent_chat_history"}
 
 
 def test_unknown_tool_fails(tmp_path):

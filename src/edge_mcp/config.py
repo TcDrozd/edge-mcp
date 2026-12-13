@@ -46,6 +46,7 @@ class Settings:
     port: int
     enforce_scopes: bool
     lan_timeout: float
+    gateway_timeout: float = 10.0
 
     @property
     def resource_url(self) -> str:
@@ -75,6 +76,7 @@ class Settings:
         try:
             port = int(env.get("EDGE_MCP_PORT", "8000"))
             lan_timeout = float(env.get("EDGE_MCP_LAN_TIMEOUT", "5"))
+            gateway_timeout = float(env.get("EDGE_MCP_GATEWAY_TIMEOUT", "10"))
         except ValueError as exc:
             raise ConfigError(f"Bad numeric setting: {exc}") from exc
 
@@ -88,4 +90,5 @@ class Settings:
             port=port,
             enforce_scopes=_bool(env.get("EDGE_MCP_ENFORCE_SCOPES")),
             lan_timeout=lan_timeout,
+            gateway_timeout=gateway_timeout,
         )
