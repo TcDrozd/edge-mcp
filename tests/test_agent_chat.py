@@ -9,13 +9,13 @@ import stat
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from websockets.asyncio.server import serve
 
 from edge_mcp import openclaw_gateway, openclaw_pair
 from edge_mcp.openclaw_gateway import (
     DeviceIdentity,
     GatewayError,
     PairingRequired,
-    auth_payload_v3,
     open_session,
 )
 from edge_mcp.registry import RegistryError, load_tools
@@ -82,7 +82,15 @@ class FakeSocket:
         assert p["role"] == "operator" and p["scopes"] == ["operator.read"]
         assert p["client"]["id"] == "gateway-client" and p["minProtocol"] == 4
         token = (p.get("auth") or {}).get("token")
-        payload = auth_payload_v3(device_id=dev["id"], scopes=p["scopes"], signed_at_ms=self.ts, token=token, nonce=self.nonce)
+        # Independently encode the v3 payload, so a client serialization change
+        # cannot silently change both sides of the signature test.
+        assert p["maxProtocol"] == 4
+        assert p["client"]["mode"] == "backend"
+        assert (p["client"]["platform"], p["client"]["deviceFamily"]) == ("linux", "server")
+        payload = (
+            f"v3|{dev['id']}|gateway-client|backend|operator|operator.read|"
+            f"{self.ts}|{token}|{self.nonce}|linux|server"
+        )
         Ed25519PublicKey.from_public_bytes(raw_pub).verify(_unb64(dev["signature"]), payload.encode())  # raises if bad
         self.gw.connects.append(token)
         if self.gw.pairing:
@@ -203,6 +211,29 @@ def test_tampered_identity_is_refused(identity):
 
 
 # --- gateway client --------------------------------------------------------
+
+
+async def test_history_over_loopback_websocket(identity, monkeypatch):
+    # Exercise the actual websockets client and its connection options. No
+    # Tailscale, Gateway installation or real identity is needed.
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    gw = FakeGateway(history=HISTORY)
+
+    async def handler(socket):
+        peer = FakeSocket(gw)
+        await socket.send(await peer.recv())  # challenge
+        async for request in socket:
+            await peer.send(request)
+            while peer.out:
+                await socket.send(await peer.recv())
+
+    params = {"sessionKey": SESSION_KEY, "limit": 6, "maxBytes": 262144}
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with open_session(f"ws://127.0.0.1:{port}", DeviceIdentity.load(identity), timeout=3) as conn:
+            assert await conn.call("chat.history", params, timeout=3) == HISTORY
+    assert gw.connects == [DEVICE_TOKEN]
+    assert gw.calls == [("chat.history", params)]
 
 
 async def test_session_refuses_broader_grant(identity):

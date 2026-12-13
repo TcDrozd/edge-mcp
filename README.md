@@ -107,6 +107,34 @@ docker image inspect edge-mcp:local --format '{{index .Config.Labels "org.openco
 
 The first start after a restart can take a minute on a throttled VM.
 
+### Use an image from GitHub Actions
+
+Pull requests to `main` and pushes to `main` run pytest on Python 3.12 and 3.14.
+If both pass, native amd64 and arm64 runners build the image and start Compose
+with the example configuration. The smoke test checks the container user,
+audit database, pairing CLI, health endpoint, OAuth discovery and the 401
+challenge for an unsigned MCP request. CI needs no homelab credentials.
+
+On a push to `main`, each successful container job uploads the exact image it
+tested and a SHA-256 checksum as a workflow artifact for seven days. Deployment
+is manual. No runner connects to the VM.
+
+From a successful **CI and delivery** run on `main`, download the artifact for
+the desired commit and the VM's CPU (`uname -m` on the VM gives `x86_64` for
+`amd64` or `aarch64` for `arm64`). Extract it into an empty directory.
+From that directory on your machine, with the VM configured as above:
+
+```bash
+host=my-edge-vm    # your SSH alias
+shasum -a 256 -c edge-mcp-*.tar.gz.sha256 &&
+  ssh "$host" 'docker load && cd edge-mcp && docker compose up -d --no-build --wait' < edge-mcp-*.tar.gz
+```
+
+Adjust the remote directory if necessary. Keep the VM's Compose file in sync
+with the selected revision. The archive contains the `edge-mcp:local` image
+only. The VM keeps its own configuration, device identity and audit data.
+To roll back the image, repeat with a previous successful artifact.
+
 ## OpenClaw group chat (`agent_chat_history`)
 
 Lets Claude read what an OpenClaw agent and the people in one of its group
