@@ -67,7 +67,6 @@ jobs:
           cp tools.example.yaml tools.yaml
           sudo install -d -m 700 -o 10001 data
           docker compose up --detach --no-build --wait --wait-timeout 90
-          docker compose exec -T edge-mcp edge-mcp-openclaw-pair --help > /dev/null
           docker compose exec -T edge-mcp python - < tests/smoke_http.py
       - name: Show startup logs on failure
         if: failure()

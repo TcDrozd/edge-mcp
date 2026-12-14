@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -18,9 +18,8 @@ import yaml
 # error, so a typo fails loudly at startup instead of silently doing nothing.
 KNOWN_TOOLS = {"ping", "homelab_status", "ha_states", "ha_history", "frigate_events", "agent_chat_history"}
 
-# agent_chat_history only reads group chat sessions, e.g. agent:main:telegram:group:-1001234567890
-# (optionally :topic:<n>). Direct messages, the main session and cron sessions are refused.
-GROUP_SESSION_KEY = re.compile(r"^agent:[A-Za-z0-9_-]+:[a-z0-9_-]+:group:-?[A-Za-z0-9_@.-]+(:topic:\d+)?$")
+# agent_chat_history names chats as the OpenClaw chat helper does (docs/openclaw-chat-api.md).
+# The names go into the helper's URL path, so they stay this plain.
 CHAT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 # v1 is read-only. homelab.write is reserved for a later, gated ha_control.
@@ -67,42 +66,24 @@ def _check_names(tool: str, key: str, value: Any, *, required: bool) -> list[str
     return value
 
 
-def _check_ws_url(tool: str, url: Any) -> str:
-    if not isinstance(url, str):
-        raise RegistryError(f"{tool}: target must be a string URL")
-    parsed = urlparse(url)
-    if parsed.scheme not in {"ws", "wss"} or not parsed.netloc:
-        raise RegistryError(f"{tool}: target must be a ws:// or wss:// gateway URL, got {url!r}")
-    if parsed.username or parsed.password or parsed.query:
-        raise RegistryError(f"{tool}: target must not carry credentials or a query string")
-    return url.rstrip("/")
-
-
-def _check_agent_chat(name: str, raw: dict[str, Any], options: dict[str, Any]) -> str:
-    target = _check_ws_url(name, raw.get("target"))
-    if raw.get("credential_env"):
-        raise RegistryError(f"{name}: no credential_env; the device token lives in identity_file")
-    identity = options.get("identity_file")
-    if not isinstance(identity, str) or not PurePosixPath(identity).is_absolute():
-        raise RegistryError(f"{name}: 'identity_file' must be an absolute path")
+def _check_agent_chat(name: str, options: dict[str, Any]) -> None:
+    # Configs from the paired-device version fail loudly instead of half-loading.
+    if "identity_file" in options:
+        raise RegistryError(f"{name}: 'identity_file' is no longer used; edge-mcp now reads chats from the OpenClaw chat helper")
     chats = options.get("chats")
-    if not isinstance(chats, dict) or not chats:
-        raise RegistryError(f"{name}: 'chats' must map a short chat name to a group session key")
-    for chat, key in chats.items():
-        if not isinstance(chat, str) or not CHAT_NAME.match(chat):
+    if isinstance(chats, dict):
+        raise RegistryError(f"{name}: 'chats' is now a list of chat names; session keys belong in the chat helper's config")
+    chats = _check_names(name, "chats", chats, required=True)
+    for chat in chats:
+        if not CHAT_NAME.match(chat):
             raise RegistryError(f"{name}: chat name {chat!r} must be lowercase letters, digits or _")
-        if not isinstance(key, str) or not GROUP_SESSION_KEY.match(key):
-            raise RegistryError(f"{name}: chats.{chat} must be a group session key like agent:main:telegram:group:-100...")
-    if len(set(chats.values())) != len(chats):
-        raise RegistryError(f"{name}: two chat names point at the same session")
     max_messages = options.get("max_messages", 30)
     if not isinstance(max_messages, int) or isinstance(max_messages, bool) or not 1 <= max_messages <= 50:
         raise RegistryError(f"{name}: 'max_messages' must be an integer from 1 to 50")
     max_chars = options.get("max_chars", 1500)
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or not 200 <= max_chars <= 4000:
         raise RegistryError(f"{name}: 'max_chars' must be an integer from 200 to 4000")
-    options.update(chats=dict(chats), max_messages=max_messages, max_chars=max_chars)
-    return target
+    options.update(chats=chats, max_messages=max_messages, max_chars=max_chars)
 
 
 def _validate(name: str, raw: dict[str, Any]) -> ToolSpec:
@@ -159,7 +140,10 @@ def _validate(name: str, raw: dict[str, Any]) -> ToolSpec:
             raise RegistryError("frigate_events: 'max_events' must be an integer from 1 to 100")
         options["max_events"] = max_events
     if name == "agent_chat_history":
-        target = _check_agent_chat(name, raw, options)
+        target = _check_url(name, "target", target)
+        if not credential_env:
+            raise RegistryError(f"{name}: 'credential_env' is required (the chat helper's bearer token)")
+        _check_agent_chat(name, options)
     if name == "homelab_status":
         watchers = options.get("watchers")
         if not isinstance(watchers, dict) or not watchers:

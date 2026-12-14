@@ -6,7 +6,6 @@ model as an enum. No tool takes a URL, host, path, command or free-form query.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -24,9 +23,6 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 class ToolContext:
     lan: LanClient
     enforce_scopes: bool
-    gateway_timeout: float = 10.0
-    # How OpenClaw gateway tools open a WebSocket; tests swap in a fake gateway.
-    ws_connect: Callable | None = None
 
 
 def choice(names: list[str]) -> Any:
