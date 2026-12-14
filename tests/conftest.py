@@ -80,7 +80,7 @@ def fake_lan_handler(request: httpx.Request) -> httpx.Response:
 
 @pytest.fixture
 def make_app(settings, keypair):
-    def _make(tools_file, ws_connect=None):
+    def _make(tools_file, lan_handler=fake_lan_handler):
         verifier = OwnerOnlyJWTVerifier(
             allowed_subs=settings.allowed_subs,
             public_key=keypair.public_key,
@@ -89,8 +89,8 @@ def make_app(settings, keypair):
             algorithm="RS256",
         )
         auth = AuthKitProvider(authkit_domain=ISSUER, base_url=BASE, token_verifier=verifier)
-        lan = LanClient(transport=httpx.MockTransport(fake_lan_handler))
-        mcp = build_server(settings, load_tools(tools_file), auth=auth, lan=lan, ws_connect=ws_connect)
+        lan = LanClient(transport=httpx.MockTransport(lan_handler))
+        mcp = build_server(settings, load_tools(tools_file), auth=auth, lan=lan)
         return mcp.http_app(path="/mcp")
 
     return _make

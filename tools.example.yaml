@@ -48,15 +48,15 @@ tools:
     cameras: [front, back]
     labels: [person, car, dog]
 
-  # Read an OpenClaw agent's group chat (e.g. a Telegram group the agent is in).
-  # Off until you've paired a read-only device with edge-mcp-openclaw-pair; see
-  # "OpenClaw group chat" in the README. Only group session keys are accepted.
+  # Read an OpenClaw agent's group chats (e.g. Telegram topics the agent is in)
+  # through the OpenClaw chat helper on the agent's host. The helper holds the
+  # Gateway credentials and maps each chat name to a session key; edge-mcp only
+  # knows the names. See "OpenClaw group chat" in the README.
   agent_chat_history:
     enabled: false
     scope: homelab.read
-    target: wss://openclaw-host.your-tailnet.ts.net    # the gateway's WebSocket URL
-    identity_file: /config/openclaw/device.json         # written by the pairing CLI, chmod 600
+    target: http://openclaw-host.your-tailnet.ts.net:18960   # the chat helper
+    credential_env: OC_CHAT_HELPER_TOKEN
     max_messages: 30
     max_chars: 1500
-    chats:
-      team_chat: agent:main:telegram:group:-1001234567890
+    chats: [team_general, team_ops]                          # names from the helper's config

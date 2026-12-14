@@ -135,56 +135,47 @@ shasum -a 256 -c edge-mcp-*.tar.gz.sha256 &&
 
 Adjust the remote directory if necessary. Keep the VM's Compose file in sync
 with the selected revision. The archive contains the `edge-mcp:local` image
-only. The VM keeps its own configuration, device identity and audit data.
+only. The VM keeps its own configuration and audit data.
 To roll back the image, repeat with a previous successful artifact.
 
 ## OpenClaw group chat (`agent_chat_history`)
 
-Lets Claude read what an OpenClaw agent and the people in one of its group
-chats (say, a Telegram group) have been saying, so it can check in on the
-agent. It can't post, run tools or touch config.
+Lets Claude read what an OpenClaw agent and the people in its group chats
+(say, a Telegram group or its topics) have been saying, so it can check in on
+the agent. It can't post, run tools or touch config.
+
+edge-mcp doesn't talk to OpenClaw itself. It calls the OpenClaw chat helper, a
+small service on the OpenClaw host kept in its own repository. The API between
+them is in [docs/openclaw-chat-api.md](docs/openclaw-chat-api.md).
 
 How it stays narrow:
 
-- edge-mcp is its **own paired device** on the Gateway, approved for
-  `operator.read` only. It calls exactly one RPC, `chat.history`, and drops the
-  device connection unless it receives exactly `operator.read`.
-  The chat allowlist is enforced by edge-mcp. The Gateway scope itself covers
-  other reads, so protect the device file like a credential.
-- The model picks a chat by short name (`team_chat`); the session key, URL and
-  token never reach it. Only **group** session keys load
-  (`agent:<agent>:<channel>:group:<id>[:topic:<n>]`): no DMs, no main session.
-- Tool calls, tool results and system rows are dropped; each message is capped
-  at `max_chars`. The audit log stores the chat name and limit, never text.
-- The device key and token live in `identity_file` (chmod 600, never in git).
-  The Gateway's shared token is typed once at a hidden prompt to pair, then
-  forgotten. Revoke anytime on the OpenClaw host with `openclaw devices revoke`
-  or `openclaw devices remove`.
+- The helper holds the Gateway credentials and maps each chat name to a group
+  session key. edge-mcp holds only the helper's URL, a bearer token (in `.env`)
+  and the chat names, so nothing on the edge VM can reach other OpenClaw
+  sessions.
+- The model picks a chat by short name (`team_ops`); the URL and token never
+  reach it. edge-mcp asks only for names in its own `tools.yaml`, and the
+  helper serves only names in its own config.
+- The helper drops tool calls, tool results and system rows. edge-mcp checks
+  again: it refuses a response for the wrong chat, keeps only user and
+  assistant text, and caps each message at `max_chars`. The audit log stores
+  the chat name and limit, never text.
 
-Use a direct `wss://` endpoint on your tailnet, for example through Tailscale
-Serve. The client rejects redirects. For initial pairing, avoid a direct
-loopback connection or a plain SSH port forward. OpenClaw [does not issue a
-new device token to this backend client on direct loopback](https://docs.openclaw.ai/gateway/protocol/handshake).
+Setup:
 
-1. On the OpenClaw host, find the group's session key:
-   `openclaw sessions --json` (look for `...:group:<chatId>`).
-2. Add the `agent_chat_history` entry to `tools.yaml` with that key under
-   `chats`, leave `enabled: false` for now.
-3. Make the identity folder and pair (the container user is uid 10001):
-   ```bash
-   sudo install -d -m 700 -o 10001 openclaw
-   docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair init
-   docker compose run --rm -it -v "$PWD/openclaw:/config/openclaw" edge-mcp edge-mcp-openclaw-pair pair
-   ```
-   `pair` prints a request id. On the OpenClaw host, `openclaw devices list`
-   should show it asking for role `operator`, scope `operator.read`; then
-   `openclaw devices approve <requestId>` and run `pair` again. It checks the
-   new device token in memory before saving it. Look for
-   `granted scopes: operator.read` and `readable` for each chat. An empty
-   result does not confirm the session key. Verify it against a known group
-   message before relying on the tool.
-4. Mount the folder read-only in `docker-compose.yml`
-   (`- ./openclaw:/config/openclaw:ro`), set `enabled: true`, recreate.
+1. Run the chat helper on the OpenClaw host, listening on an address the VM
+   can reach (a tailnet address, not every interface), and note its token.
+2. Let the VM reach that one port, and check it from the VM with a TCP probe.
+3. Put the token in `.env` as `OC_CHAT_HELPER_TOKEN`.
+4. Add the `agent_chat_history` entry to `tools.yaml` with the helper's URL
+   and the chat names from its config, set `enabled: true`, recreate.
+
+Upgrading from the version that paired edge-mcp with the Gateway directly:
+edge-mcp now refuses to start while `tools.yaml` still has `identity_file` or
+a `chats` map of session keys, so update the entry before deploying. Then
+revoke the old device on the OpenClaw host (`openclaw devices revoke` or
+`openclaw devices remove`) and delete the VM's `openclaw/` folder.
 
 ## WorkOS setup
 
