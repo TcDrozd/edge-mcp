@@ -66,16 +66,21 @@ curl -si -X POST http://localhost:8000/mcp \
 
 ## Deploy on the edge VM
 
+For an existing installation, keep `.env`, `tools.yaml` and `data/`. Skip
+the initial setup and go straight to [GHCR](#deploy-from-ghcr).
+
+On a **new VM only**, prepare the local configuration in the repo checkout.
+
 ```bash
 cp .env.example .env && chmod 600 .env    # fill in base URL, AuthKit domain, allowed user IDs
 cp tools.example.yaml tools.yaml
 mkdir -p data && sudo chown 10001 data    # the container's non-root user writes audit.db here
-docker compose up -d --build
 ```
 
 If something else already uses port 8000, set `EDGE_MCP_HOST_PORT` in `.env`
 rather than editing `docker-compose.yml`, so `git pull` stays clean.
 
+Start the service using [GHCR](#deploy-from-ghcr) or a [local build](#local-build-fallback).
 Then add `deploy/nginx-edge-mcp.conf` to the MCP hostname's server block,
 test discovery and sign-in with MCP Inspector, and only then uncomment the
 `allow …; deny all;` lines: Anthropic's two published outbound ranges
@@ -85,7 +90,58 @@ Tailscale (point the hostname at the VM's tailnet address).
 If the hostname is shared with another app, add only the `/mcp` and
 `/.well-known/oauth-*` locations, not the catch-all `location /`.
 
-### Small VM? Build on your own machine
+### Deploy from GHCR
+
+1. Wait for **Publish tested images to GHCR** to succeed in the
+   [CI and delivery workflow](https://github.com/TcDrozd/edge-mcp/actions/workflows/ci.yml)
+   on `main`. A pull request runs tests and skips publishing. The first successful
+   publish creates the [container package](https://github.com/users/TcDrozd/packages/container/package/edge-mcp).
+   Actions uses its built-in `GITHUB_TOKEN`. No custom secret or VM access is required.
+2. On the VM, sign in once as the Linux user that runs Compose. For a private
+   package, create a [personal access token (classic)](https://github.com/settings/tokens/new?scopes=read:packages)
+   with only `read:packages`. Run `docker login ghcr.io -u TcDrozd` and enter it
+   at the password prompt. Keep it out of the app's `.env`. For a public
+   package, skip login. See [GitHub's registry guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+3. In the VM's checkout on `main`, run `git pull --ff-only`. Add this line to
+   the existing `.env`, preserving the other settings.
+
+   ```dotenv
+   EDGE_MCP_IMAGE=ghcr.io/tcdrozd/edge-mcp:main
+   ```
+
+4. Check that `docker compose config --images` prints the GHCR image above.
+   Pull the image and start the service. Docker selects amd64 or arm64
+   for the VM. The first health check can take a minute on a small host.
+
+   ```bash
+   docker compose pull && docker compose up -d --no-build --pull never --wait
+   docker compose ps
+   docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$(docker compose ps -q edge-mcp)"
+   ```
+
+The revision should match the commit shown in the successful Actions run.
+For later releases, wait for publishing to finish and run the following in
+the VM's checkout. Each deployment is manual.
+
+```bash
+git pull --ff-only &&
+  docker compose pull &&
+  docker compose up -d --no-build --pull never --wait
+```
+
+To roll back, set `EDGE_MCP_IMAGE` in `.env` to
+`ghcr.io/tcdrozd/edge-mcp:sha-<full-commit-SHA>` from a previous successful
+publish. Repeat the pull and start commands. Restore `:main` to resume
+tracking new builds. If you need to undo the first switch and still have
+the old local image, remove the setting and run
+`docker compose up -d --no-build --pull never --wait`.
+
+### Local build fallback
+
+With `EDGE_MCP_IMAGE` unset, Compose uses `edge-mcp:local`. To build directly
+on a host with enough memory, run `docker compose up -d --build`.
+
+#### Build on another machine over SSH
 
 On a free-tier-sized VM (about 1 GB of RAM, a fraction of a CPU), the image
 build can stall the whole box for many minutes. Build where you work instead,
@@ -98,7 +154,7 @@ deploy/push-image.sh <ssh-host> [remote-dir]    # remote-dir defaults to edge-mc
 It builds the commit you have checked out for the VM's CPU (it asks the VM, so
 an arm64 laptop can build for an x86_64 VM), labels the image with that commit,
 streams it with `docker save | ssh … docker load`, and restarts the container
-with `docker compose up -d --no-build`. Config changes (`docker-compose.yml`,
+with a one-time `EDGE_MCP_IMAGE=edge-mcp:local` override. Config changes (`docker-compose.yml`,
 `.env`, `tools.yaml`) still reach the VM through `git pull` and your own edits.
 `<ssh-host>` is any SSH alias, so it can point at a private address (a VPN or
 tailnet) if the public path is slow or unreliable for large uploads.
@@ -106,12 +162,12 @@ tailnet) if the public path is slow or unreliable for large uploads.
 To see which commit the VM runs:
 
 ```bash
-docker image inspect edge-mcp:local --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$(docker compose ps -q edge-mcp)"
 ```
 
 The first start after a restart can take a minute on a throttled VM.
 
-### Use an image from GitHub Actions
+### How CI publishes images
 
 Pull requests to `main` and pushes to `main` run pytest on Python 3.12 and 3.14.
 If both pass, native amd64 and arm64 runners build the image and start Compose
@@ -120,8 +176,13 @@ audit database, health endpoint, OAuth discovery and the 401
 challenge for an unsigned MCP request. CI needs no homelab credentials.
 
 On a push to `main`, each successful container job uploads the exact image it
-tested and a SHA-256 checksum as a workflow artifact for seven days. Deployment
-is manual. No runner connects to the VM.
+tested and a SHA-256 checksum as a workflow artifact for seven days. Once
+both jobs pass, a separate job verifies the checksums, platforms and revisions.
+Only that job gets `packages: write`. It combines both tested builds under
+one GHCR tag per commit and updates `:main` if the commit is still the
+branch tip. No runner connects to the VM.
+
+### Deploy an artifact over SSH as a fallback
 
 From a successful **CI and delivery** run on `main`, download the artifact for
 the desired commit and the VM's CPU (`uname -m` on the VM gives `x86_64` for
@@ -131,7 +192,7 @@ From that directory on your machine, with the VM configured as above:
 ```bash
 host=my-edge-vm    # your SSH alias
 shasum -a 256 -c edge-mcp-*.tar.gz.sha256 &&
-  ssh "$host" 'docker load && cd edge-mcp && docker compose up -d --no-build --wait' < edge-mcp-*.tar.gz
+  ssh "$host" 'docker load && cd edge-mcp && EDGE_MCP_IMAGE=edge-mcp:local docker compose up -d --no-build --pull never --wait' < edge-mcp-*.tar.gz
 ```
 
 Adjust the remote directory if necessary. Keep the VM's Compose file in sync
