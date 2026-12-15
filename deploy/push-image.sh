@@ -40,6 +40,8 @@ echo "==> sending to $host"
 docker save "$image" | gzip -1 | ssh "$host" 'gunzip | docker load'
 
 echo "==> restarting on $host"
-ssh "$host" "cd $(printf %q "$remote_dir") && docker compose up -d --no-build"
+# Use the image just loaded even when the VM's .env normally selects GHCR.
+# shellcheck disable=SC2029  # Quote both local values for the remote shell.
+ssh "$host" "cd $(printf %q "$remote_dir") && EDGE_MCP_IMAGE=$image docker compose up -d --no-build --pull never"
 
 echo "==> done; the VM now runs $rev"

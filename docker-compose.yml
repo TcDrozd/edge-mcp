@@ -3,7 +3,7 @@
 services:
   edge-mcp:
     build: .
-    image: edge-mcp:local
+    image: ${EDGE_MCP_IMAGE:-edge-mcp:local}
     restart: unless-stopped
     env_file: .env                 # secrets live here, outside the image (gitignored)
     ports:
