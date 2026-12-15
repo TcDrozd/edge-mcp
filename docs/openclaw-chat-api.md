@@ -1,86 +1,73 @@
-# OpenClaw chat helper API, v1
+# OpenClaw transcript export API, v1
 
-The contract between edge-mcp's `agent_chat_history` tool and the OpenClaw chat
-helper, a small service that runs on the OpenClaw host. The helper owns
-everything sensitive: the Gateway connection and credentials, and the mapping
-from chat names to OpenClaw session keys. edge-mcp only knows the helper's URL,
-a bearer token and the chat names.
-
-This document lives in both repositories. Change it in both, or bump the
-version.
+`agent_chat_history` reads transcripts through the Ampersand export helper
+on the OpenClaw host. The Flask service and the exporter run separately
+from edge-mcp. The helper serves files written by the exporter. Neither the
+HTTP client nor the helper needs an OpenClaw Gateway credential.
 
 ## Request
 
-```
-GET /v1/chats/{chat}/messages?limit={n}
+```http
+GET /v1/chats/ampersand_ops/messages?limit=20&max_chars=2000&include_tools=true&cursor=123
 Authorization: Bearer {token}
 Accept: application/json
 ```
 
-- `chat`: a chat name from the helper's config, matching `^[a-z][a-z0-9_]{0,31}$`.
-  The helper maps it to a group session key. Session keys never appear in the
-  API.
-- `limit`: integer from 1 to 50. Optional, default 20.
-- No other query parameters, methods or paths are served.
+The path is `/v1/chats/{chat}/messages`. The model chooses a short name from
+`tools.yaml` matching `^[a-z][a-z0-9_]{0,31}$`. An operator can check the
+helper's `GET /v1/chats` to populate the list. edge-mcp never discovers or
+enables new chats automatically.
 
-## Response: 200
+| Query parameter | What edge-mcp sends |
+| --- | --- |
+| `limit` | Requested row count from 1 through `max_messages` (up to 50). Defaults to the smaller of 20 and `max_messages`. |
+| `max_chars` | Configured character cap per row, 200–4000. Always sent, including on text-only requests. |
+| `include_tools` | `true` only when the caller requests tool calls and results. Omitted by default. |
+| `cursor` | Previous page's `older` string, 1–15 decimal digits with no leading zero. Omitted for the latest page. |
+
+## Example response with tool output
 
 ```json
 {
-  "chat": "team_ops",
+  "chat": "ampersand_ops",
   "messages": [
-    {"role": "user", "time": "2026-12-14T15:04:05+00:00", "sender": "Dana", "text": "can you check the build?"},
-    {"role": "assistant", "time": "2026-12-14T15:04:30+00:00", "text": "Build is green.", "truncated": true}
-  ]
+    {"role": "user", "id": "a", "time": "2026-12-14T15:04:05+00:00", "sender": "Dana", "text": "Check the build"},
+    {"role": "assistant", "id": "b", "time": null, "model": "example", "text": "Checking now."},
+    {"role": "tool_call", "id": "b", "time": null, "tool": "build_status", "call_id": "c1", "text": "{}"},
+    {"role": "tool_result", "id": "c", "time": null, "tool": "build_status", "call_id": "c1", "text": "Passed"}
+  ],
+  "older": "100"
 }
 ```
 
-- `chat`: the name from the request path, echoed back.
-- `messages`: oldest first, at most `limit` items. Empty list if the chat has
-  no messages.
-- Each message:
-  - `role`: `"user"` or `"assistant"`. Nothing else.
-  - `text`: non-empty string, plain text only. The helper drops tool calls, tool
-    results, system rows and non-text content, then caps each message at its
-    configured `max_chars`.
-  - `time`: ISO 8601 with a UTC offset, or `null` when OpenClaw gave none.
-  - `sender`: optional display name, at most 80 characters.
-  - `truncated`: optional, only ever `true`. Present when the helper or OpenClaw
-    shortened the text.
+The helper returns the requested chat and a `messages` array, oldest first.
+An empty array is valid. To read further back, send `cursor=100` with the
+same chat and tool visibility as in this example. The last page omits `older`.
+edge-mcp drops malformed cursors from responses.
 
-edge-mcp ignores fields it doesn't know, so the helper may add fields without a
-version bump. Removing or changing a field needs `/v2/`.
+Rows from one stored message share a contiguous `id` group. The helper
+keeps that group together at a page boundary. When trimming to the newest
+`limit` rows, edge-mcp retains any earlier rows with that same boundary
+`id` and removes the internal IDs from its result. A tool call and its
+result may belong to different messages. Use `call_id` to match them.
 
-## Errors
+## Filtering and errors
 
-Any status other than 200, with a short body such as
-`{"error": "gateway unavailable"}`. edge-mcp never shows the body to the model.
-Error bodies must not carry message text, session keys, paths or tokens.
-
-| Status | When |
-|--------|------|
-| 400 | `limit` not an integer from 1 to 50, or an unexpected query parameter |
-| 401 | missing or wrong bearer token |
-| 404 | unknown chat name or unknown path |
-| 405 | any method other than GET |
-| 502 | the helper couldn't read from OpenClaw |
-| 504 | OpenClaw didn't answer in time |
-
-## Rules for the helper
-
-- Listen on the host's tailnet address, never on all interfaces.
-- Compare the bearer token in constant time.
-- Never redirect. edge-mcp doesn't follow redirects.
-- Keep responses under 1 MB, edge-mcp's response cap.
-- Only group session keys (`agent:<agent>:<channel>:group:<id>[:topic:<n>]`)
-  may be configured. Refuse DMs, the main session and cron sessions at startup.
-- Don't log message text.
-
-## What edge-mcp does with it
-
-- Asks only for chat names listed in its own `tools.yaml`, so each side checks
-  its own allowlist.
-- Refuses the response if `chat` doesn't match or `messages` isn't a list.
-- Re-checks every message: drops rows with another role or no text, re-caps
-  text at its own `max_chars`, cuts `sender` to 80 characters and `time` to 40.
-- Records the chat name and limit in its audit log, never message text.
+- edge-mcp rejects a mismatched chat or a missing or non-list `messages` value.
+- It keeps `user` and `assistant` text, adding `tool_call` and `tool_result`
+  only when requested. It discards blank or non-string text, other roles and
+  unknown fields. All returned content is untrusted.
+- It trims text to `max_chars` and sets `truncated: true` if either side
+  shortened it. Each row includes `time` (up to 40 characters or `null`).
+  Spoken rows may include `sender` (80 characters) and assistant rows may
+  include `model` (64 characters).
+- Tool rows may include `tool` (64 characters) and `call_id` (80 characters).
+  Only failed results carry `is_error: true`.
+- Use a tailnet-only listener and a dedicated bearer token. edge-mcp follows
+  no redirects, caps the response at 1,000,000 bytes and reports non-200
+  status codes without exposing the body. It audits request arguments
+  and result size without recording returned text or tool output.
+- Keep the helper's allowlist independent of the client. Export only the
+  intended group chats. Exclude DMs, private sessions and cron sessions.
+  Compare tokens in constant time and keep credentials and transcript text
+  out of helper logs and error bodies.

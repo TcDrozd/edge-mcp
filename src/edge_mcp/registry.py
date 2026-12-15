@@ -72,10 +72,10 @@ def _check_agent_chat(name: str, options: dict[str, Any]) -> None:
         raise RegistryError(f"{name}: 'identity_file' is no longer used; edge-mcp now reads chats from the OpenClaw chat helper")
     chats = options.get("chats")
     if isinstance(chats, dict):
-        raise RegistryError(f"{name}: 'chats' is now a list of chat names; session keys belong in the chat helper's config")
+        raise RegistryError(f"{name}: 'chats' must be a list of chat names from the export endpoint")
     chats = _check_names(name, "chats", chats, required=True)
     for chat in chats:
-        if not CHAT_NAME.match(chat):
+        if not CHAT_NAME.fullmatch(chat):
             raise RegistryError(f"{name}: chat name {chat!r} must be lowercase letters, digits or _")
     max_messages = options.get("max_messages", 30)
     if not isinstance(max_messages, int) or isinstance(max_messages, bool) or not 1 <= max_messages <= 50:
