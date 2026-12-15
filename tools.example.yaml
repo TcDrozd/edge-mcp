@@ -1,8 +1,7 @@
 # Copy to tools.yaml (gitignored) and mount it at /config/tools.yaml.
 # A tool that isn't listed here, or isn't enabled, does not exist.
-# Every argument a tool accepts comes from the allowlists below; no tool
-# takes a URL, host or free-form query. No secrets in this file: each tool
-# names the env var that holds its credential.
+# Tools accept allowlisted names and bounded options. No tool takes a URL,
+# host or free-form query. Each tool names the env var for its credential.
 
 tools:
   ping:
@@ -48,15 +47,17 @@ tools:
     cameras: [front, back]
     labels: [person, car, dog]
 
-  # Read an OpenClaw agent's group chats (e.g. Telegram topics the agent is in)
-  # through the OpenClaw chat helper on the agent's host. The helper holds the
-  # Gateway credentials and maps each chat name to a session key; edge-mcp only
-  # knows the names. See "OpenClaw group chat" in the README.
+  # Read exported OpenClaw transcripts through the separate Ampersand helper.
+  # See "OpenClaw group chat" in the README before enabling.
   agent_chat_history:
     enabled: false
     scope: homelab.read
-    target: http://openclaw-host.your-tailnet.ts.net:18960   # the chat helper
-    credential_env: OC_CHAT_HELPER_TOKEN
-    max_messages: 30
-    max_chars: 1500
-    chats: [team_general, team_ops]                          # names from the helper's config
+    target: http://openclaw-host.your-tailnet.ts.net:18962  # tailnet only
+    credential_env: AMPERSAND_EXPORT_TOKEN
+    # Choose names from GET /v1/chats. Add new topics explicitly to allow them.
+    chats:
+      - ampersand_main
+      - ampersand_ops
+      - ampersand_general
+    max_messages: 50   # limit ceiling (1-50), keeps rows from one stored message together
+    max_chars: 2000    # characters per row (200-4000), also sent to the helper

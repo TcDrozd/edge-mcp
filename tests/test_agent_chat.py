@@ -10,7 +10,7 @@ from fastmcp.exceptions import ToolError
 from edge_mcp.registry import RegistryError, load_tools
 from edge_mcp.tools.agent_chat import clean
 
-HELPER = "http://openclaw-host.example.ts.net:18960"
+HELPER = "http://openclaw-host.example.ts.net:18962"
 HELPER_TOKEN = "helper-token-read-only"
 SECRET_TEXT = "the quiet password is pelican"  # stands in for chat content that must not reach logs
 
@@ -18,7 +18,7 @@ REPLY = {
     "chat": "team_ops",
     "messages": [
         {"role": "user", "time": "2026-12-14T15:04:05+00:00", "sender": "Dana", "text": "can you check the build?"},
-        {"role": "toolResult", "time": None, "text": "raw tool output"},
+        {"role": "tool_result", "time": None, "text": "raw tool output"},
         {"role": "assistant", "time": None, "text": "x" * 5000},
         {"role": "assistant", "time": "2026-12-14T15:05:00+00:00", "text": SECRET_TEXT, "added_later": "ignored"},
     ],
@@ -90,6 +90,7 @@ def test_registry_refuses_paired_device_config(tmp_path, extra, match):
         ("[Team]", "lowercase"),
         ("[team-ops]", "lowercase"),
         ("[1team]", "lowercase"),
+        (r'["team_ops\n"]', "lowercase"),
         ("['team/../ops']", "lowercase"),
         ("[team_ops, team_ops]", "duplicates"),
         ("[]", "must not be empty"),
@@ -175,6 +176,9 @@ async def test_tool_lists_chat_names_not_url_or_token(make_app, tmp_path, sessio
         (tool,) = (await s.call("tools/list"))["result"]["tools"]
     assert tool["name"] == "agent_chat_history"
     assert tool["annotations"]["readOnlyHint"] is True
+    props = tool["inputSchema"]["properties"]
+    assert props["include_tools"]["default"] is False
+    assert "cursor" in props and "max_chars" not in props
     schema = json.dumps(tool["inputSchema"])
     assert "team_ops" in schema and "team_general" in schema
     assert "openclaw-host" not in schema and HELPER_TOKEN not in schema
@@ -192,12 +196,59 @@ async def test_tool_reads_helper_and_audit_keeps_no_text(make_app, tmp_path, ses
     assert len(result["messages"]) == 2
     (req,) = helper.requests
     assert req.method == "GET"
-    assert str(req.url) == f"{HELPER}/v1/chats/team_ops/messages?limit=2"
+    assert str(req.url) == f"{HELPER}/v1/chats/team_ops/messages?limit=2&max_chars=300"
     assert req.headers["Authorization"] == f"Bearer {HELPER_TOKEN}"
     with sqlite3.connect(settings.audit_db) as conn:
         rows = conn.execute("select tool, arguments, outcome from tool_calls").fetchall()
     assert rows == [("agent_chat_history", '{"chat": "team_ops", "limit": 2}', "allowed")]
     assert SECRET_TEXT not in settings.audit_db.read_bytes().decode("latin-1")
+
+
+async def test_page_back_with_tool_output(make_app, tmp_path, session, token, settings):
+    helper = FakeHelper(body={
+        "chat": "team_ops",
+        "messages": [
+            {"id": "b", "role": "tool_call", "tool": "build", "call_id": "c1", "text": "{}"},
+            {"id": "c", "role": "tool_result", "tool": "build", "call_id": "c1", "text": SECRET_TEXT},
+        ],
+        "older": "123",
+    })
+    app = make_app(tools_yaml(tmp_path), lan_handler=helper)
+    args = {"chat": "team_ops", "include_tools": True}
+    async with session(app, token()) as s:
+        await s.start()
+        out = await s.call("tools/call", {"name": "agent_chat_history", "arguments": args})
+        page = out["result"]["structuredContent"]
+        assert page["older"] == "123"
+        call, result = page["messages"]
+        assert call["call_id"] == result["call_id"] == "c1"
+        assert result["text"] == SECRET_TEXT
+        helper.body = {"chat": "team_ops", "messages": [{"id": "a", "role": "user", "text": "Build?"}]}
+        out = await s.call("tools/call", {
+            "name": "agent_chat_history", "arguments": {**args, "cursor": page["older"]},
+        })
+    assert out["result"]["structuredContent"] == {
+        "chat": "team_ops", "messages": [{"role": "user", "text": "Build?", "time": None}],
+    }
+    first, second = helper.requests
+    params = {"limit": "10", "max_chars": "300", "include_tools": "true"}
+    assert dict(first.url.params) == params
+    assert dict(second.url.params) == {**params, "cursor": "123"}
+    with sqlite3.connect(settings.audit_db) as db:
+        rows = db.execute("SELECT * FROM tool_calls").fetchall()
+    assert len(rows) == 2 and SECRET_TEXT not in str(rows)
+
+
+@pytest.mark.parametrize("cursor", ["0", "01", "123\n", "1" * 16, "1&limit=50"])
+async def test_invalid_cursor_never_reaches_helper(make_app, tmp_path, session, token, cursor):
+    helper = FakeHelper()
+    app = make_app(tools_yaml(tmp_path), lan_handler=helper)
+    async with session(app, token()) as s:
+        await s.start()
+        args = {"chat": "team_ops", "cursor": cursor}
+        bad = await s.call("tools/call", {"name": "agent_chat_history", "arguments": args})
+    assert bad.get("error") or bad["result"]["isError"] is True
+    assert helper.requests == []
 
 
 async def test_unlisted_chat_never_reaches_helper(make_app, tmp_path, session, token):

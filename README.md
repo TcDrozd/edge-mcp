@@ -21,9 +21,10 @@ claude.ai ──HTTPS──> nginx (edge VM) ──> edge-mcp :8000 ──Tailsc
   plus your own: the audit log keeps them apart, and you can cut either off alone.
 - **Tools from `tools.yaml` only.** A tool not listed, or not `enabled`, never
   registers. Unknown names, write scopes and non-http targets fail at startup.
-- **Allowlists as enums.** Every argument is a name from `tools.yaml`
-  (entities, groups, cameras, labels, watchers). No tool takes a URL, host,
-  path, command or free text.
+- **Allowlists as enums.** Resource names come from `tools.yaml` (entities,
+  groups, cameras, labels, watchers, chats). Other arguments are bounded
+  options such as limits and page cursors. No tool takes a URL, host, path,
+  command or free text.
 - **Tools:** `ping` (on), plus `homelab_status`, `ha_states`, `ha_history`,
   `frigate_events` and `agent_chat_history` (written and tested against fakes,
   off in the example config).
@@ -115,7 +116,7 @@ The first start after a restart can take a minute on a throttled VM.
 Pull requests to `main` and pushes to `main` run pytest on Python 3.12 and 3.14.
 If both pass, native amd64 and arm64 runners build the image and start Compose
 with the example configuration. The smoke test checks the container user,
-audit database, pairing CLI, health endpoint, OAuth discovery and the 401
+audit database, health endpoint, OAuth discovery and the 401
 challenge for an unsigned MCP request. CI needs no homelab credentials.
 
 On a push to `main`, each successful container job uploads the exact image it
@@ -140,36 +141,35 @@ To roll back the image, repeat with a previous successful artifact.
 
 ## OpenClaw group chat (`agent_chat_history`)
 
-Lets Claude read what an OpenClaw agent and the people in its group chats
-(say, a Telegram group or its topics) have been saying, so it can check in on
-the agent. It can't post, run tools or touch config.
+The tool reads group transcripts from the separate Ampersand export helper
+on the OpenClaw host. A local exporter writes the files that the helper
+serves. Neither the helper nor edge-mcp needs a Gateway credential. The tool
+can't post or execute anything. See the [HTTP contract](docs/openclaw-chat-api.md).
 
-edge-mcp doesn't talk to OpenClaw itself. It calls the OpenClaw chat helper, a
-small service on the OpenClaw host kept in its own repository. The API between
-them is in [docs/openclaw-chat-api.md](docs/openclaw-chat-api.md).
+By default, `{"chat": "ampersand_ops"}` returns the latest 20 user and assistant
+messages, oldest first, subject to the configured limits. Set `include_tools`
+to `true` to also read tool calls and results, paired by `call_id`. These can
+contain sensitive data. Any caller with access to the tool can request them.
+The audit log records arguments and result size, never the returned text.
 
-How it stays narrow:
+When a response includes `older`, pass it as `cursor` with the same chat and
+`include_tools` setting to fetch the preceding page. Stop when `older` is absent.
+A page can exceed `limit` to keep one stored message's rows together.
 
-- The helper holds the Gateway credentials and maps each chat name to a group
-  session key. edge-mcp holds only the helper's URL, a bearer token (in `.env`)
-  and the chat names, so nothing on the edge VM can reach other OpenClaw
-  sessions.
-- The model picks a chat by short name (`team_ops`); the URL and token never
-  reach it. edge-mcp asks only for names in its own `tools.yaml`, and the
-  helper serves only names in its own config.
-- The helper drops tool calls, tool results and system rows. edge-mcp checks
-  again: it refuses a response for the wrong chat, keeps only user and
-  assistant text, and caps each message at `max_chars`. The audit log stores
-  the chat name and limit, never text.
+### Connect the export helper
 
-Setup:
-
-1. Run the chat helper on the OpenClaw host, listening on an address the VM
-   can reach (a tailnet address, not every interface), and note its token.
-2. Let the VM reach that one port, and check it from the VM with a TCP probe.
-3. Put the token in `.env` as `OC_CHAT_HELPER_TOKEN`.
-4. Add the `agent_chat_history` entry to `tools.yaml` with the helper's URL
-   and the chat names from its config, set `enabled: true`, recreate.
+1. Allow the edge VM to reach the helper over Tailscale. The example uses
+   port 18962. The helper must accept `max_chars` on every request.
+2. Put the helper's bearer token from `~/.config/ampersand-export/server-token`
+   on the OpenClaw host into the VM's `.env` as `AMPERSAND_EXPORT_TOKEN`.
+   An existing variable such as `OC_CHAT_HELPER_TOKEN` also works if it holds
+   the export token and `credential_env` matches.
+3. Copy just the `agent_chat_history` entry from `tools.example.yaml` into the
+   VM's `tools.yaml` under `tools`. Set `target` to the helper's tailnet URL
+   and list only the names you want to expose from the helper's `GET /v1/chats`.
+   New topics require an explicit allowlist entry.
+4. Set `enabled: true` and recreate the container with the updated image and
+   configuration.
 
 Upgrading from the version that paired edge-mcp with the Gateway directly:
 edge-mcp now refuses to start while `tools.yaml` still has `identity_file` or
